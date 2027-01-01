@@ -39,6 +39,8 @@
 #include "queue.hh"
 #include "panic.hh"
 #include "hsapi.hh"
+#include "o3ds_session.hh"
+#include <ui/confirm.hh>
 #include "more.hh"
 #include "next.hh"
 #include "i18n.hh"
@@ -161,10 +163,6 @@ private:
 };
 #endif
 
-static void brick_negro()
-{
-}
-
 #if defined(RELEASE) || defined(FORCE_UPDATE_CHECK)
 [[noreturn]] static void block_app(str::type header, str::type msg, Result associated_result = 0xE7E3FFFF) {
 	ui::set_focus(true);
@@ -203,8 +201,14 @@ void wlan_thread_exit() {
 	svcCloseHandle(*ctr::wlan::connect_mtx());
 }
 
+int o3ds_direct_main();
+
 int main(int argc, char* argv[])
 {
+	// Select before graphics or networking starts. Keep the two lifecycles separate.
+	hidScanInput();
+	if (!(hidKeysHeld() & KEY_X)) return o3ds_direct_main();
+
 	((void) argc);
 	((void) argv);
 
@@ -282,10 +286,6 @@ int main(int argc, char* argv[])
 #else
 	disableAutoWlan = true;
 #endif
-
-	/* IYKYK. */
-	if(settings::get()->lang == lang::spanish)
-		brick_negro();
 
 	/* Checking if the user actually speaks the target language should be done before any other string is displayed to the user. */
 	if(languageDetected && settings::get()->lang != lang::english)
@@ -423,6 +423,12 @@ int main(int argc, char* argv[])
 		rq.render_finite_button(0xFFFFFFFF & ~(btn_exclude_mask));
 	}
 #endif
+
+	// No network request with application credentials until explicit confirmation.
+	if (!ui::Confirm::exec("Enter developer API details?",
+	    "3hs O3DS - unofficial fork. Requires hShop API access for erista.me. Never enter a Nintendo or Discord password. For public links, start without X.") ||
+	    !o3ds::session::sign_in())
+		return 0;
 
 	/* bottom screen button row setup */
 

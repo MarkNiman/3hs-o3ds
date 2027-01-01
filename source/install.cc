@@ -14,7 +14,7 @@
  * this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "circular_queue.hh"
+#include "o3ds_pipe.hh"
 #include "httpclient.hh"
 #include "settings.hh"
 #include "install.hh"
@@ -61,9 +61,9 @@ struct thread_data {
 	ctr::Event thread_to_ui_event;
 	ctr::Event ui_to_thread_event;
 	Result last_result;
-	ThreadState state;
-	u32 known_offset;
-	u32 known_size;
+	std::atomic<ThreadState> state{ThreadState::Installing};
+	std::atomic<u32> known_offset;
+	std::atomic<u32> known_size;
 
 	thread_data() :
 		thread_to_ui_event(ctr::Event::ResetType::Oneshot),
@@ -141,7 +141,7 @@ static Result install_generic(http::ResumableDownload *downloader, thread_data &
 	data.last_result = 0;
 
 	// launch the actual install thread
-	ctr::thread<thread_data *> install_generic_thread(install_generic_thread_main, 1, (thread_data *)&data);
+	ctr::thread<> install_generic_thread([&data]{ install_generic_thread_main(&data); }, 1);
 
 	while (1)
 	{
@@ -153,7 +153,10 @@ static Result install_generic(http::ResumableDownload *downloader, thread_data &
 			/* the install thread wants us to display a timeout to the user */
 			if (ui::timeoutscreen(data.last_result, 10)) data.state = ThreadState::Abort;
 			else                                        data.state = ThreadState::Installing;
-			if (on_progress) (*on_progress)(downloader->downloaded(), downloader->maybe_total_size());
+			if (on_progress && size_unknown)
+				(*on_progress)(downloader->downloaded(), downloader->maybe_total_size());
+			else if (on_progress && data.known_size.load())
+				(*on_progress)(data.known_offset, data.known_size);
 			data.ui_to_thread_event.signal();
 		} else if (on_progress && data.state == ThreadState::Installing) {
 			/* the install thread wants us to simply update the progress */
@@ -209,12 +212,6 @@ struct TitleInformation {
 	u64 file_size;
 	bool isKTR;
 	u16 version;
-};
-
-struct Chunk {
-	void *ptr;
-	u32 size;
-	u32 offset;
 };
 
 static Result install_generic_file(get_url_func *get_url, prog_func *on_progress, bool reinstallable, const std::string& destdir, bool dev_auth = true)
@@ -320,149 +317,106 @@ static Result install_generic_cia(get_url_func *get_url, prog_func *on_progress,
 	FS_MediaType dest = info.tid.installation_media();
 	Result res;
 
-	/* check if the title is already installed and perhaps reinstall */
-	bool has_ticket = ctr::mng::ticket_exists(info.tid);
-	bool has_title  = ctr::mng::title_exists(info.tid); /* we do not need to check on gamecart here because we can't reinstall on gamecart (duh) */
-	if(has_ticket && !has_title)
-	{
-		ctr::mng::delete_ticket(info.tid.raw);
-		/* reload dbs */
-		AM_QueryAvailableExternalTitleDatabase(NULL);
-	}
-	AM_TitleEntry entry;
-	/* only reinstall if we want to update */
-	/* TODO: We should probably attempt to get this info from the CIA when the first chunk downloads */
-	if(has_title && !(R_FAILED(ctr::mng::get_title_entry(info.tid.raw, entry)) || entry.version > info.version))
-	{
-		if(reinstallable || ISET_DEFAULT_REINSTALL)
-		{
-			FS_MediaType mydest;
-			ctr::title_id mytid;
-			if(R_FAILED(res = APT_GetAppletInfo((NS_APPID) envGetAptAppId(), &mytid.raw, (u8 *) &mydest, nullptr, nullptr, nullptr)))
-				return res;
-			/* we can only delete titles that are not ourselves */
-			if(envIsHomebrew() || mytid != info.tid || mydest != dest)
-			{
-				if(R_FAILED(res = ctr::mng::delete_title(info.tid.raw, ctr::mng::DeleteTitleFlag::DeleteTicket | ctr::mng::DeleteTitleFlag::CheckExist)))
-					return res;
-				/* reload dbs */
-				AM_QueryAvailableExternalTitleDatabase(NULL);
-			}
-		}
-		else return APPERR_NOREINSTALL;
-	}
-
 	/* check if the title is meant exclusively for the "new" series */
 	if(info.isKTR && !ctr::mng::is_n3ds())
 		return APPERR_NOSUPPORT;
 
-	/* we can only start the CIA installation a bit later due to
-	 * some checks requiring file size, which is gotten through
-	 * downloader.on_total_size_try_get() */
+	o3ds::Pipe pipe;
+	if (!pipe.valid()) return APPERR_OUT_OF_MEM;
 
-	http::ResumableDownload downloader(hsapi_enabled, do_ver_check, dev_auth);
-	Handle ciaHandle = DL_HANDLE_INVALID;
-	u32 written;
-
-	thread_data data {};
-	CircularQueue<Chunk> chunks;
-	LightEvent stop_am_thread;
-	LightEvent_Init(&stop_am_thread, RESET_STICKY);
-	Result am_res = 0;
-
-	ctr::thread<> am_thread([&]() -> void {
-		u32 written;
-
-		while(!LightEvent_TryWait(&stop_am_thread))
+	// Do not remove a previous installation before checking the response and SD space.
+	auto prepare_reinstall = [&]() -> Result {
+		Result res;
+		/* check if the title is already installed and perhaps reinstall */
+		bool has_ticket = ctr::mng::ticket_exists(info.tid);
+		bool has_title  = ctr::mng::title_exists(info.tid); /* we do not need to check on gamecart here because we can't reinstall on gamecart (duh) */
+		if(has_ticket && !has_title)
 		{
-			const Chunk chunk = chunks.dequeue();
-
-			if (!chunk.ptr) break;
-
-			/* we don't need to add the FS_WRITE_FLUSH flag because AM just ignores write flags... */
-			am_res = FSFILE_Write(ciaHandle, &written, chunk.offset, chunk.ptr, chunk.size, 0);
-			free(chunk.ptr);
-
-			/* if we failed to write the cia abort the downloader */
-			if(R_FAILED(am_res))
-			{
-				downloader.abort();
-				break;
-			}
-
-			if (info.file_size != -1ULL) {
-				data.known_offset = chunk.offset + chunk.size;
-				data.known_size = info.file_size;
-			}
+			ctr::mng::delete_ticket(info.tid.raw);
+			/* reload dbs */
+			AM_QueryAvailableExternalTitleDatabase(NULL);
 		}
+		AM_TitleEntry entry;
+		/* only reinstall if we want to update */
+		/* TODO: We should probably attempt to get this info from the CIA when the first chunk downloads */
+		if(has_title && !(R_FAILED(ctr::mng::get_title_entry(info.tid.raw, entry)) || entry.version > info.version))
+		{
+			if(reinstallable || ISET_DEFAULT_REINSTALL)
+			{
+				FS_MediaType mydest;
+				ctr::title_id mytid;
+				if(R_FAILED(res = APT_GetAppletInfo((NS_APPID) envGetAptAppId(), &mytid.raw, (u8 *) &mydest, nullptr, nullptr, nullptr)))
+					return res;
+				/* we can only delete titles that are not ourselves */
+				if(envIsHomebrew() || mytid != info.tid || mydest != dest)
+				{
+					if(R_FAILED(res = ctr::mng::delete_title(info.tid.raw, ctr::mng::DeleteTitleFlag::DeleteTicket | ctr::mng::DeleteTitleFlag::CheckExist)))
+						return res;
+					/* reload dbs */
+					AM_QueryAvailableExternalTitleDatabase(NULL);
+				}
+			}
+			else return APPERR_NOREINSTALL;
+		}
+
+		return 0;
+	};
+
+	http::ResumableDownload downloader(hsapi_enabled, do_ver_check, dev_auth, &pipe);
+	Handle ciaHandle = DL_HANDLE_INVALID;
+	thread_data data {};
+	ctr::thread<> am_thread([&] {
+		pipe.drain([&](const void *src, uint32_t length, uint32_t offset) -> int32_t {
+			u32 written = 0;
+			Result wr = FSFILE_Write(ciaHandle, &written, offset, src, length, 0);
+			if (R_FAILED(wr)) return wr;
+			if (written != length) return APPERR_INCOMPLETE_WRITE;
+			if (info.file_size != -1ULL) {
+				data.known_size = info.file_size;
+				data.known_offset = offset + length;
+			}
+			return 0;
+		});
 	}, 1);
 
 	downloader.on_total_size_try_get([&]() -> Result {
-		if(!downloader.maybe_total_size())
-			return APPERR_NOSIZE;
-		/* we do a little "do we have the required size" check before we do the actual work */
-		ctr::InstallDestination dest = info.tid.detect_dest();
-		if(!have_enough_space(dest, downloader.maybe_total_size()))
-			return APPERR_NOSPACE;
-
-		/* just here can we actually start installing */
-		res = AM_StartCiaInstall(dest.to_mediatype(), &ciaHandle);
-		if(R_FAILED(res)) ciaHandle = DL_HANDLE_INVALID;
+		const u32 total = downloader.maybe_total_size();
+		if (!total) return APPERR_NOSIZE;
+		if (info.file_size != -1ULL && info.file_size != total) return APPERR_INCOMPLETE_WRITE;
+		data.known_size = total;
+		auto target = info.tid.detect_dest();
+		if (!have_enough_space(target, total)) return APPERR_NOSPACE;
+		Result rc = prepare_reinstall();
+		if (R_FAILED(rc)) return rc;
+		rc = AM_StartCiaInstall(target.to_mediatype(), &ciaHandle);
+		if (R_FAILED(rc)) {
+			ciaHandle = DL_HANDLE_INVALID;
+			return rc;
+		}
 		active_dl_handle = ciaHandle;
 		active_dl_type = InstallType::CIA;
-		return res;
-	});
-
-	downloader.on_chunk([&](size_t chunk_size) -> Result {
-		/* first we copy the data into a chunk and push it into the queue */
-		void *buf_copy = malloc(chunk_size);
-
-		if (!buf_copy)
-			return APPERR_OUT_OF_MEM;
-
-		memcpy(buf_copy, downloader.data_buffer(), chunk_size);
-		do {
-			if (chunks.try_enqueue(Chunk { .ptr = buf_copy, .size = chunk_size, .offset = downloader.downloaded() })) {
-				return 0;
-			}
-
-			svcSleepThread(0); /* yield just in case */
-		} while (!downloader.is_exiting());
-
-		free(buf_copy);
 		return 0;
 	});
 
-	/*
-		home menu polls AM, and if this is done while something is installing, it will crash.
-		thus, we must disallow suspending while a title is installing
-	*/
+	downloader.on_chunk([&](size_t bytes) -> Result {
+		if (pipe.queued_bytes() != downloader.downloaded()) return APPERR_INCOMPLETE_WRITE;
+		if (!pipe.commit(bytes, [&]{ return downloader.is_exiting(); }))
+			return pipe.error() ? pipe.error() : (Result)APPERR_CANCELLED;
+		downloader.rotate_buffer();
+		return 0;
+	});
+
 	bool homeAllowedRestore = aptIsHomeAllowed();
 	aptSetHomeAllowed(false);
-
 	res = install_generic(&downloader, data, get_url, on_progress, info.file_size == -1ULL);
-
-	do {
-		if (chunks.try_enqueue(Chunk{})) {
-			break;
-		}
-	} while (!am_thread.join(0));
-
-	if (R_FAILED(res) || R_FAILED(am_res)) {
-		LightEvent_Signal(&stop_am_thread);
-	}
-
-	/* wait for thread exit */
+	pipe.finish(R_SUCCEEDED(res));
 	am_thread.join();
-
-	/* clean up any leftover chunks */
-	while (!chunks.empty())
-		free(chunks.dequeue().ptr);
-
-	ilog("install_generic returned %08lX", res);
-	ilog("AM thread returned %08lX", am_res);
-	if(R_FAILED(am_res))
-		res = am_res;
+	if (pipe.error()) res = pipe.error();
+	if (R_SUCCEEDED(res) && (!pipe.written() || pipe.written() != downloader.maybe_total_size()))
+		res = APPERR_INCOMPLETE_WRITE;
+	if (R_SUCCEEDED(res) && on_progress)
+		(*on_progress)(pipe.written(), pipe.written());
+	ilog("O3DS wrote %lu bytes, writer queue full %lu times", (unsigned long)pipe.written(), (unsigned long)pipe.waits());
 
 	/* finalize install */
 	if (ciaHandle != DL_HANDLE_INVALID)

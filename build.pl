@@ -13,6 +13,7 @@ sub error;
 my @source_directories = qw(
 	3rd/nnc/source
 	source
+	direct
 );
 
 # Directories to add to the include path
@@ -21,6 +22,8 @@ my @include_directories = qw(
 	include/ctr
 	include/ctr/vfs
 	3rd
+	3rd/nnc/include
+	3rd/nblib
 	3rd/3rd
 	.
 );
@@ -40,10 +43,10 @@ my $romfs_dir = "romfs";
 my $graphics_output = "$romfs_dir/gfx";
 
 # Name of the project, name of the binary
-my $binary_name = "3hs";
+my $binary_name = "3hs-o3ds";
 
 # These are in addition to "-lcitro2d -lcitro3d -lctru -lm"
-my $libraries = "-lmbedcrypto";
+my $libraries = "-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz";
 
 # Define to 1 if this project contains C++ files, otherwise 0
 my $cpp_project = 1;
@@ -55,14 +58,10 @@ my $c_version   = "gnu17";
 # Always "arm-none-eabi-" for 3DS projects
 my $compiler_prefix = "arm-none-eabi-";
 
-# RSF file for compiling a CIA
-my $cia_rsf = "cia_stuff/3hs.rsf";
-
-my $app_title = "3hs";
-my $app_description = "An on-device client for hShop";
-my $app_author = "hShop";
+my $app_title = "3hs O3DS";
+my $app_description = "Unofficial 3hs fork for Old Nintendo 3DS";
+my $app_author = "3hs O3DS contributors";
 my $app_icon = "cia_stuff/icon.png";
-my $app_banner = "cia_stuff/banner.bnr";
 
 # Configuration subroutine, this is called when a new target is made
 #  and should contain additional configuration (i.e. set CFLAGS, LDFLAGS, etc)
@@ -78,7 +77,7 @@ sub configure {
 	my $dserv     = getconf "debug_server", "HS_DEBUG_SERVER";
 	my $upbase    = getconf "update_base", "HS_UPDATE_BASE";
 	my $cdnbase   = getconf "cdn_base", "HS_CDN_BASE";
-	my $siteloc   = getconf "site_url", "HS_WEBSITE";
+	my $siteloc   = getconf("site_url", "HS_SITE_URL") || $ENV{HS_WEBSITE};
 	my $nbloc     = getconf "nb_base", "HS_NB_BASE";
 	my $htbackend = getconf("http_backend") || 'httpc';
 
@@ -88,10 +87,8 @@ sub configure {
 	my $htbackend_enum_val;
 	if ($htbackend eq 'httpc' || $htbackend eq 'system') {
 		$htbackend_enum_val = "HTTP_BACKEND_HTTPC";
-	} elsif ($htbackend eq 'curl') {
-		$htbackend_enum_val = "HTTP_BACKEND_CURL";
 	} else {
-		error "http_backend must be 'httpc', 'system' or 'curl'!";
+		error "O3DS requires http_backend=httpc or system!";
 	}
 
 	my $cflags = "-D__3HS__";
@@ -107,7 +104,7 @@ sub configure {
 	$cflags .= " -DHTTP_BACKEND=\"$htbackend_enum_val\"";
 
 	my $libs = "";
-	$libs .= " -lcurl -lz -lmbedx509 -lmbedtls" if $htbackend eq 'curl';
+
 
 	return <<EOF;
 CFLAGS   :=$cflags
@@ -115,32 +112,19 @@ CXXFLAGS := \$(CFLAGS)
 LIBS     :=$libs
 
 PREDEPS    := \$(BUILD)/i18n_tab.cc data/dark.hstx data/light.hstx
-CLEAN_DEPS := clean-3hstool
 EOF
 }
 
 # Configure rules subroutine, this subroutine should return additional rules you need
 #  for your makefile
 sub configure_rules {
-	my $release_flag_3hstool = "";
-	$release_flag_3hstool = "RELEASE=1" if hasconf "release";
 	return <<EOF;
 \$(BUILD)/i18n_tab.cc: \$(shell find lang/ -not -name '*.pl' -type f)
 	\@echo i18n_tab.cc
 	\@echo i18n_tab.hh
 	\$(SILENT)mkdir -p \$(BUILD)
-	\$(SILENT)./lang/make.pl --build \$(BUILD) --lang 'lang/'
+	\$(SILENT)perl lang/make.pl --build \$(BUILD) --lang 'lang/'
 
-data/dark.hstx data/light.hstx: 3hstool/3hstool 3hstool/dark.cfg 3hstool/light.cfg
-	\$(SILENT)./3hstool/make_default_themes.sh
-
-3hstool/3hstool:
-	\$(SILENT)cd 3hstool; make -f Makefile $release_flag_3hstool
-
-.PHONY: 3hstool clean-3hstool
-3hstool: 3hstool/3hstool
-clean-3hstool:
-	\$(SILENT)cd 3hstool; make -f Makefile clean
 EOF
 }
 
@@ -149,7 +133,7 @@ sub configure_help {
 	return <<EOF;
   debug, DEBUG=1                        enable debug flags (default when the release flag is not present)
   release, RELEASE=1                    enable optimization + some minor changes for production
-  http_backend, HTTP_BACKEND [backend]  http backend, either httpc/system or curl
+  http_backend, HTTP_BACKEND [backend]  http backend, httpc/system only
   full_log, FULL_LOG=1                  enable full logging capabilities (default when release flag is not present)
   device_id, DEVICE_ID [device-id]      sets the device id for device-specific builds
   debug_server, HS_DEBUG_SERVER [url]   sets the debug server url
@@ -196,11 +180,8 @@ Options:
   --configure, -c           configure a target, also requires --init or --target
   --help, -h                display this message
 
-General environment variables:
-  VERSION [version]  sets the cia version
-
 General configure options:
-  targets, TARGETS [build-targets]  sets a list of targets to build by default, a space seperated list of these: elf, 3dsx, cia, 3dslink, citra
+  targets, TARGETS [build-targets]  space-separated targets: objects (compile only), elf, 3dsx, 3dslink, citra
 
 Project configure options:
 $proj_help
@@ -272,6 +253,7 @@ sub make_file_list {
 	find { no_chdir => 1, wanted => sub { push @data_files, $_ if -f; } }, @data_directories;
 	find { no_chdir => 1, wanted => sub { push @gfx_files, $_ if -f; } }, $graphics_directory;
 
+	@files = sort @files;
 	my $str = "\nSOURCE_FILES := \\\n";
 	for my $f (@files) {
 		$str .= "\t$f \\\n";
@@ -283,7 +265,7 @@ sub make_file_list {
 		$str .= "\t$f \\\n";
 	}
 	$str .= "\n";
-	for my $f (@gfx_files) {
+	for my $f (sort @gfx_files) {
 		if ($f =~ /\.t3s$/) {
 			$f = basename $f;
 			$f =~ s/\.t3s/\.t3x/;
@@ -321,7 +303,7 @@ sub make_file_list {
 		}
 	} }, "$build_dir/build";
 
-	for my $f (@data_files) {
+	for my $f (sort @data_files) {
 		my $name = basename $f;
 		symlink "../../$f", "$build_dir/build/$name.bin";
 		$str .= "\t$name.o \\\n";
@@ -334,7 +316,10 @@ sub make_file_list {
 
 sub execute_make {
 	print "Executing make for target '$target' ...\n";
-	system "make -f $build_dir/$target.target.mk -j$jobs " . join ' ', @ARGV;
+	system "make", "-f", "$build_dir/$target.target.mk", "-j$jobs", @ARGV;
+	die "Cannot start make: $!" if $? == -1;
+	exit (128 + ($? & 127)) if $? & 127;
+	exit ($? >> 8) if $?;
 }
 
 sub make_target {
@@ -403,8 +388,6 @@ if ($help) {
 	my $smdhtool = "smdhtool";
 	my $bin2s = "bin2s";
 	my $tex3ds = "tex3ds";
-	my $bannertool = "bannertool";
-	my $makerom = "makerom";
 	my $_3dslink = "3dslink";
 	my $citra = "citra-qt";
 	my $ld = $cpp_project ? $cxx : $cc;
@@ -421,20 +404,19 @@ if ($help) {
 include $build_dir/file-list.mk
 
 # 3DS configuration
-SYSFLAGS := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft \\
-	-isystem/opt/devkitpro/devkitARM/arm-none-eabi/include/c++/12.2.0 -isystem/opt/devkitpro/devkitARM/arm-none-eabi/include/c++/12.2.0/arm-none-eabi
+SYSFLAGS := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 SOURCE_FLAGS := \\
 	\$(SYSFLAGS) \\
 	-fcompare-debug-second -ffunction-sections \\
 	$sys_include_flags \\
 	$include_flags \\
-	-D__3DS__ -D_3DS
+	-D__3DS__ -D_3DS -DCURL_STATICLIB -DO3DS_COMBINED
 
 CXXFLAGS += \$(SOURCE_FLAGS) -fno-rtti -fno-exceptions -std=$cpp_version
 CFLAGS += \$(SOURCE_FLAGS) -std=$c_version
 
-LDFLAGS += \$(SYSFLAGS) -specs=3dsx.specs
+LDFLAGS += \$(SYSFLAGS) -specs=3dsx.specs -Wl,--gc-sections,-z,noexecstack
 ASFLAGS += \$(SYSFLAGS)
 
 LIBS += $libraries -lcitro2d -lcitro3d -lctru -lm -L$portlibs_path/lib -L$libctru_path/lib
@@ -442,10 +424,6 @@ LIBS += $libraries -lcitro2d -lcitro3d -lctru -lm -L$portlibs_path/lib -L$libctr
 
 # Tools setup
 export PATH := $devkitarm/bin/:$devkitpro/tools/bin:$devkitpro/portlibs/3ds/bin:\$(PATH)
-
-ifeq (\$(VERSION),)
-	VERSION := 0
-endif
 
 GRAPHICS     := \$(addprefix $graphics_output/,\$(T3XFILES)) \$(foreach f,\$(T3XFILES),$data_build/\$(f:.t3x=.h))
 DATA_OBJECTS := \$(addprefix $data_build/,\$(DATA_OBJECTS))
@@ -464,9 +442,9 @@ clean: \$(CLEAN_DEPS)
 clean-data:
 	\$(SILENT)rm -f \$(DATA_OBJECTS)
 
-.PHONY: 3dsx elf cia
+.PHONY: objects 3dsx elf
+objects: \$(PREDEPS) \$(GRAPHICS) \$(DATA_OBJECTS) \$(OBJECT_FILES) \$(BUILD)/$binary_name.smdh
 3dsx: $binary_name.3dsx
-cia: $binary_name.cia
 elf: $binary_name.elf
 
 .PHONY: 3dslink citra
@@ -475,12 +453,10 @@ elf: $binary_name.elf
 citra: $binary_name.3dsx
 	\$(SILENT)$citra \$<
 
-$binary_name.3dsx: $binary_name.elf \$(BUILD)/$binary_name.smdh
-	\$(SILENT)$_3dsxtool $binary_name.elf $binary_name.3dsx --smdh=\$(BUILD)/$binary_name.smdh --romfs=$romfs_dir
-	\@echo built ... \$@
-
-$binary_name.cia: $binary_name.elf \$(BUILD)/$binary_name.smdh \$(BUILD)/$binary_name.bnr
-	\$(SILENT)$makerom -f cia -o \$@ -target t -elf $binary_name.elf -icon \$(BUILD)/$binary_name.smdh -banner \$(BUILD)/$binary_name.bnr -rsf $cia_rsf -DROMFS_PATH="$romfs_dir" -ver \$(VERSION)
+$binary_name.3dsx: $binary_name.elf \$(BUILD)/$binary_name.smdh direct/net/romfs/cacert.pem direct/net/romfs/MPL-2.0.txt
+	\$(SILENT)mkdir -p \$(BUILD)/romfs
+	\$(SILENT)cp -R $romfs_dir/. direct/net/romfs/. \$(BUILD)/romfs/
+	\$(SILENT)$_3dsxtool $binary_name.elf $binary_name.3dsx --smdh=\$(BUILD)/$binary_name.smdh --romfs=\$(BUILD)/romfs
 	\@echo built ... \$@
 
 $binary_name.elf: \$(PREDEPS) \$(GRAPHICS) \$(DATA_OBJECTS) \$(OBJECT_FILES)
@@ -488,11 +464,11 @@ $binary_name.elf: \$(PREDEPS) \$(GRAPHICS) \$(DATA_OBJECTS) \$(OBJECT_FILES)
 	\@echo built ... \$@
 
 \$(BUILD)/$binary_name.smdh: $app_icon
-	\$(SILENT)$bannertool makesmdh -f visible,nosavebackups -i \$< -s "$app_title" -l "$app_description" -p "$app_author" -o \$@ >/dev/null
+	\$(SILENT)$smdhtool --create "$app_title" "$app_description" "$app_author" \$< \$@
 	\@echo built ... `basename \$@`
 
-\$(BUILD)/$binary_name.bnr:
-	\$(SILENT)cp $app_banner \$@
+# These generate headers used by several translation units on a fresh build.
+\$(OBJECT_FILES): | \$(PREDEPS) \$(GRAPHICS) \$(DATA_OBJECTS)
 
 \$(BUILD)/%.o: %.cc
 	\@echo \$(notdir \$<)
@@ -511,13 +487,16 @@ $binary_name.elf: \$(PREDEPS) \$(GRAPHICS) \$(DATA_OBJECTS) \$(OBJECT_FILES)
 
 $graphics_output/%.t3x $data_build/%.h: $graphics_directory/%.t3s
 	\@echo \$(notdir \$<)
-	\$(SILENT)mkdir -p \$(dir \$@)
+	\$(SILENT)mkdir -p $graphics_output $data_build
 	\$(SILENT)$tex3ds -i \$< -H $data_build/\$*.h -o $graphics_output/\$*.t3x
 
 $data_build/%.o: $data_build/%.bin
 	\@echo `basename \$< | sed 's/\.bin//'`
 	\$(SILENT)mkdir -p \$(dir \$@)
-	\$(SILENT)$bin2s -a 4 -H $data_build/`echo \$* | tr . _`.h \$< | $as -o \$@
+	\$(SILENT)$bin2s -a 4 -H $data_build/`echo \$* | tr . _`.h \$< > \$@.s
+	\$(SILENT)echo >> \$@.s
+	\$(SILENT)$as -o \$@ \$@.s
+	\$(SILENT)rm -f \$@.s
 
 -include \$(OBJECT_FILES:.o=.d)
 EOF

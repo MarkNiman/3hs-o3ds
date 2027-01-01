@@ -1,3 +1,6 @@
+3hs O3DS 0.1 - Read O3DS.md first for installation, updated build commands and API access.
+This is the original upstream README for reference. Its build examples do not apply to this fork.
+
         = = 3hs = =
 
 Blobfrii 3ds client for erista's hShop.

@@ -18,6 +18,8 @@
 #define inc_httpclient_hh
 
 #include "sync.hh"
+#include <atomic>
+namespace o3ds { class Pipe; }
 #include <functional>
 #include <string>
 #include <3ds.h>
@@ -44,7 +46,8 @@ namespace http
 		static Result global_init();
 		static void global_abort();
 
-		ResumableDownload(bool hsapi_enabled = false, bool version_check_enabled = true, bool dev_auth = false);
+		ResumableDownload(bool hsapi_enabled = false, bool version_check_enabled = true, bool dev_auth = false, o3ds::Pipe *stream = nullptr);
+		void rotate_buffer();
 		~ResumableDownload();
 
 		/* Tries to execute the download, once, when called
@@ -122,8 +125,9 @@ namespace http
 		u64 timeout = DefaultTimeout;
 
 		void *buffer;
+		o3ds::Pipe *stream;
 
-		u32 totalSize = 0, downloadedSize = 0;
+		std::atomic<u32> totalSize{0}, downloadedSize{0};
 
 		HTTPC_RequestMethod method;
 		std::string url;
@@ -167,7 +171,7 @@ namespace http
 			flag_size        = 8,  /* total size was gotten */
 			flag_device_auth = 16, /* transfer is authenticated with device info */
 			flag_file_name   = 32, /* use file name from X-Filename */
-		}; int flags = 0;
+		}; std::atomic<int> flags{0};
 
 		/* linked list for the global current downloads list */
 		http::ResumableDownload *next, *prev;

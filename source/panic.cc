@@ -72,12 +72,12 @@ Result init_services(bool& isLuma)
 		return res;
 	}
 
-	res = http::ResumableDownload::global_init();
 	if(R_FAILED(res = http::ResumableDownload::global_init()))
 	{
+		socExit();
 		free(g_socbuf);
 		g_socbuf = nullptr;
-		elog("Failed to initialize ResumableDownload: %s\n");
+		elog("Failed to initialize ResumableDownload: %08lX", (unsigned long)res);
 		return res;
 	}
 

@@ -34,7 +34,7 @@
 #include <string>
 #include <vector>
 
-#define MUSIC_DIR "/3ds/3hs/music"
+#define MUSIC_DIR "/3ds/3hs-o3ds/music"
 #define MUSIC_MAX_COUNT 200
 
 struct cwav_meta {

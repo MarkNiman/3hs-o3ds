@@ -20,13 +20,15 @@
 #include "nblib/nblib/nb/single_object.hh"
 #include "nblib/nblib/objects/result.hh"
 #include "update.hh" /* includes net constants like USER_AGENT */
-#include "proxy.hh"
+#include "o3ds_pipe.hh"
+#include "o3ds_range.hh"
+#include "o3ds_session.hh"
+#if HTTP_BACKEND != HTTP_BACKEND_HTTPC
+#error The O3DS installer requires the system httpc backend.
+#endif
 #include "error.hh"
 #include "panic.hh"
 #include "log.hh"
-#if HTTP_BACKEND == HTTP_BACKEND_CURL
-#include "settings.hh"
-#endif
 #include <string.h>
 #include <unistd.h>
 #include <mbedtls/base64.h>
@@ -41,10 +43,6 @@
 
 #define TRYJ( expr ) if(R_FAILED(res = ( expr ))) goto fail
 #define HTTP_MAX_REDIRECT 10
-
-extern "C" void        hsapi_password(char *); /* hsapi_auth.c */
-extern "C" const int   hsapi_password_length;  /* hsapi_auth.c */
-extern "C" const char *hsapi_user;             /* hsapi_auth.c */
 
 static http::ResumableDownload *current_download = nullptr;
 static LightLock current_download_lock;
@@ -61,25 +59,6 @@ static bool battery_is_critical()
 	return level <= 1;
 }
 
-static const char *method_string_from_enum(HTTPC_RequestMethod method)
-{
-	switch(method)
-	{
-	case HTTPC_METHOD_GET: return "GET";
-	case HTTPC_METHOD_POST: return "POST";
-	case HTTPC_METHOD_HEAD: return "HEAD";
-	case HTTPC_METHOD_PUT: return "PUT";
-	case HTTPC_METHOD_DELETE: return "DELETE";
-	}
-	return "<unknown>";
-}
-
-#if 0
-static Result get_console_info(std::string &out_ctcert_hash, std::string &out_ctcert_sig, std::string &out_device_id) {
-	return 0;
-}
-#endif
-
 void http::ResumableDownload::global_abort()
 {
 	for(http::ResumableDownload *dl = current_download; dl; dl = dl->next)
@@ -87,13 +66,15 @@ void http::ResumableDownload::global_abort()
 	ResumableDownload::backend_global_deinit();
 }
 
-http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_check_enabled, bool dev_auth)
+http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_check_enabled, bool dev_auth, o3ds::Pipe *stream)
+	: stream(stream)
 {
 	this->hsapiEnabled = hsapi_enabled;
 	this->versionCheckEnabled = version_check_enabled;
 	if (dev_auth) this->requires_device_authentication();
 
-	this->buffer = malloc(http::ResumableDownload::ChunkMaxSize);
+	static_assert(ChunkMaxSize == o3ds::Pipe::block);
+	this->buffer = stream ? stream->current() : malloc(ChunkMaxSize);
 	panic_assert(this->buffer, "failed to allocate for download buffer");
 
 	static bool lock_is_init = false;
@@ -107,6 +88,7 @@ http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_chec
 	if(current_download)
 	{
 		this->next = current_download->next;
+		if (this->next) this->next->prev = this;
 		this->prev = current_download;
 		current_download->next = this;
 	}
@@ -119,8 +101,6 @@ http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_chec
 
 http::ResumableDownload::~ResumableDownload()
 {
-	free(this->buffer);
-
 	ctr::LockedInScope slock { &current_download_lock };
 
 	if(this->next) this->next->prev = this->prev;
@@ -132,6 +112,12 @@ http::ResumableDownload::~ResumableDownload()
 	}
 
 	this->abort_and_close();
+	if (!stream) free(this->buffer);
+}
+
+void http::ResumableDownload::rotate_buffer()
+{
+	if (stream) this->buffer = stream->current();
 }
 
 void http::ResumableDownload::abort_and_close()
@@ -140,8 +126,7 @@ void http::ResumableDownload::abort_and_close()
 		return;
 	this->abort();
 	while(this->in_progress())
-		usleep(100000); /* 0.1 second */
-	this->close_handle();
+		usleep(100000); /* the request thread owns the context and closes it */
 }
 
 void http::ResumableDownload::notify()
@@ -159,7 +144,6 @@ Result http::ResumableDownload::execute_once()
 	/* we require the sleep lock for downloads and such, lets just ensure it's available */
 	Result res = ctr::dmn::increase_sleep_lock_ref();
 	if(R_FAILED(res)) elog("failed to acquire sleep lock: %08lX", res);
-	vlog("Trying to download URL '%s'...", this->url.c_str());
 	res = this->perform_execute_once(this->url.c_str(), 0);
 	ctr::dmn::decrease_sleep_lock_ref();
 	return res;
@@ -197,7 +181,6 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 	}
 	#endif
 
-	vlog("Status code on URL %s '%s' is %ld.", method_string_from_enum(this->method), url, status);
 
 	/* we may need to redirect (status code 3xx) */
 	if(status / 100 == 3)
@@ -205,15 +188,26 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 		if(redirection_depth == HTTP_MAX_REDIRECT)
 		{
 			elog("Reached maximum amount of redirects (%d)", HTTP_MAX_REDIRECT);
-			return APPERR_MAX_REDIRECTS;
+			res = APPERR_MAX_REDIRECTS;
+			goto fail;
 		}
 
 		char newurl[1024];
 		TRYJ(httpcGetResponseHeader(&this->hctx, "location", newurl, sizeof(newurl)));
 		newurl[sizeof(newurl) - 1] = '\0';
 
+		if (flags & flag_auth) {
+			auto origin = [](std::string_view u) {
+				return u.substr(0, u.find_first_of("/?#", 8));
+			};
+			if (origin(url) != origin(newurl)) {
+				res = APPERR_NOSUPPORT;
+				goto fail;
+			}
+		}
+		this->flags &= ~flag_active;
 		this->close_handle();
-		vlog("Following redirect to %s", newurl);
+		if (is_exiting()) return APPERR_CANCELLED;
 		return this->perform_execute_once(newurl, redirection_depth + 1);
 	}
 
@@ -222,6 +216,19 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 		elog("Status code indicating failure, expected %d, got %ld", this->downloadedSize == 0 ? 200 : 206, status);
 		if (this->downloadedSize == 0 && status == 413) {
 			res = APPERR_TOO_LARGE;
+			goto fail;
+		}
+		if (stream) {
+			res = downloaded() ? APPERR_NORANGE : APPERR_NON200;
+			goto fail;
+		}
+	}
+
+	if (stream && downloaded()) {
+		char range[96]{};
+		if (R_FAILED(httpcGetResponseHeader(&hctx, "Content-Range", range, sizeof(range)-1)) ||
+		    !o3ds::resume_matches(range, downloaded(), maybe_total_size())) {
+			res = APPERR_NORANGE;
 			goto fail;
 		}
 	}
@@ -238,25 +245,10 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 			(bad_version = !server_version.parse(buffer, sizeof(buffer))) ||
 			server_version > update::CUR_APP_VERSION) {
 
-			this->flags &= ~(http::ResumableDownload::flag_active);
-			this->close_handle();
-			ui::RenderQueue::terminate_render();
-
-			if (bad_version) {
-				if (strnlen(buffer, sizeof(buffer)) > 8)
-					buffer[8] = '\0';
-				ilog("invalid version string '%s'... received from server", buffer);
-				error_container invalid_ver_err = get_error(APPERR_INVALID_VERSION_STRING);
-				report_error(invalid_ver_err);
-				handle_error(invalid_ver_err);
-			}
-			else
-			{
-				ilog("current app version %s is lower than API reported version %s", VERSION, buffer);
-				ui::notice(PSTRING(min_constraint, VVERSION, buffer));
-			}
-
-			exit(1);
+			// Return through normal cleanup so the writer joins and AM can cancel.
+			elog("Missing/invalid X-Minimum or update required");
+			res = bad_version ? APPERR_INVALID_VERSION_STRING : APPERR_NOSUPPORT;
+			goto fail;
 		}
 
 		dlog("received app version %d.%d.%d from api", server_version.maj, server_version.min, server_version.patch);
@@ -280,7 +272,9 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 
 	if(!(this->flags & http::ResumableDownload::flag_size))
 	{
-		TRYJ(httpcGetDownloadSizeState(&this->hctx, nullptr, &this->totalSize));
+		u32 length = 0;
+		TRYJ(httpcGetDownloadSizeState(&this->hctx, nullptr, &length));
+		this->totalSize = length;
 		if(R_FAILED(res = this->on_total_size_try_get_()))
 			goto fail;
 		this->notify();
@@ -308,9 +302,14 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 			elog("aborted http connection due to error: %08lX.", res);
 			goto fail;
 		}
-		if(res == (Result) HTTPC_RESULTCODE_DOWNLOADPENDING)
-			panic_assert(pos == prev_pos + http::ResumableDownload::ChunkMaxSize, "partial chunk when full expected");
 		chunk_size = pos - prev_pos;
+		if (pos < prev_pos || chunk_size > ChunkMaxSize ||
+		    (!chunk_size && res == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING) ||
+		    (stream && (downloaded() > maybe_total_size() ||
+		                chunk_size > maybe_total_size() - downloaded()))) {
+			res = APPERR_INCOMPLETE_WRITE;
+			goto fail;
+		}
 		if (this->hsapiEnabled && chunk_num == 0 && status != 200 && status != 206) {
 			nb::Result nbres;
 			if (nb::single_object::parse<nb::Result>(nbres, (u8 *)this->buffer, pos) == nb::StatusCode::SUCCESS) {
@@ -318,12 +317,13 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 				goto fail;
 			}
 		}
-		nres = this->on_chunk_(chunk_size);
-		/* we can't just assign res = nres becaues res may be either
-		 * HTTPC_RESULTCODE_DOWNLOADPENDING or 0, which we can't discard */
-		if(R_FAILED(nres)) res = nres;
-		this->notify();
+		if (chunk_size && R_FAILED(nres = this->on_chunk_(chunk_size))) {
+			res = nres;
+			goto fail;
+		}
 		this->downloadedSize += chunk_size;
+		++chunk_num;
+		this->notify();
 		prev_pos = pos;
 	} while(res == (Result) HTTPC_RESULTCODE_DOWNLOADPENDING);
 
@@ -340,22 +340,25 @@ cancel:
 
 Result http::ResumableDownload::setup_handle(const char *url)
 {
-	char *password;
 	Result res;
 
-	/* the last argument is use_default_proxy, we don't want that since we set it ourselves later */
+	/* No system or custom proxy. Never send API authentication over plaintext. */
+	if (strncmp(url, "https://", 8)) return APPERR_NOSUPPORT;
 	if(R_FAILED(res = httpcOpenContext(&this->hctx, this->method, url, 0)))
 		return res;
 
 	if(hscert_der_bin_size && strncmp(url, "https:", 6) == 0)
 		TRYJ(httpcSelectRootCertChain(&this->hctx, hscert_chain));
 
-	TRYJ(httpcSetSSLOpt(&this->hctx, SSLCOPT_DisableVerify));
-	TRYJ(httpcAddRequestHeaderField(&this->hctx, "User-Agent", USER_AGENT));
+	TRYJ(httpcAddRequestHeaderField(&this->hctx, "User-Agent", USER_AGENT " O3DS-fork/0.1"));
 	if(this->flags & http::ResumableDownload::flag_auth)
 	{
-		TRYJ(httpcAddRequestHeaderField(&this->hctx, "X-Auth-User", hsapi_user));
-		/*TRYJ(httpcAddRequestHeaderField(&this->hctx, "X-Auth-Password", password));*/password=(char*)malloc(hsapi_password_length+1);hsapi_password(password);password[hsapi_password_length]=0;TRYJ(httpcAddRequestHeaderField(&this->hctx,"X-Auth-Password",password));memset(password,0,hsapi_password_length);free(password);
+		if (!o3ds::session::permitted(url)) {
+			res = APPERR_NOSUPPORT;
+			goto fail;
+		}
+		TRYJ(httpcAddRequestHeaderField(&hctx, "X-Auth-User", o3ds::session::user));
+		TRYJ(httpcAddRequestHeaderField(&hctx, "X-Auth-Password", o3ds::session::secret));
 	}
 #if 0
 	if(this->flags & http::ResumableDownload::flag_device_auth)
@@ -370,7 +373,6 @@ Result http::ResumableDownload::setup_handle(const char *url)
 		std::string val = "bytes=" + std::to_string(this->downloadedSize) + "-";
 		TRYJ(httpcAddRequestHeaderField(&this->hctx, "Range", val.c_str()));
 	}
-	TRYJ(proxy::apply(&this->hctx));
 
 	this->flags |= http::ResumableDownload::flag_active;
 	return 0;
@@ -404,219 +406,9 @@ Result http::ResumableDownload::global_init()
 
 void http::ResumableDownload::backend_global_deinit()
 {
+	if (hscert_chain) httpcDestroyRootCertChain(hscert_chain);
+	hscert_chain = 0;
 	httpcExit();
 }
 
-#elif HTTP_BACKEND == HTTP_BACKEND_CURL
-bool http::ResumableDownload::append_header(const char *key, const char *value)
-{
-	return this->append_header((std::string(key) + ": " + value).c_str());
-}
-
-bool http::ResumableDownload::append_header(const char *line)
-{
-	struct curl_slist *nsl = curl_slist_append(this->headers, line);
-	if(!nsl) return false;
-	this->headers = nsl;
-	return true;
-}
-
-void http::ResumableDownload::close_handle()
-{
-	curl_easy_cleanup(this->handle);
-	curl_slist_free_all(this->headers);
-}
-
-size_t http::ResumableDownload::http_curl_write_callback(char *ptr, size_t size, size_t nmemb, void *userdata)
-{
-	panic_assert(size == 1, "inval");
-	size = nmemb;
-
-	http::ResumableDownload *download = (http::ResumableDownload *) userdata;
-	long code;
-	if (download->hsapiEnabled && curl_easy_getinfo(download->handle, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK && code && code != 200 && code != 206 && download->downloadedSize == 0) {
-		memcpy(download->buffer, ptr, MIN(http::ResumableDownload::ChunkMaxSize, size));
-		nb::Result nbres;
-		if (nb::single_object::parse<nb::Result>(nbres, (u8 *)download->buffer, size) == nb::StatusCode::SUCCESS) {
-			download->last_result = hsapi::handle_nb_result(nbres);
-		}
-		return 0;
-	}
-
-	while(size)
-	{
-		u32 current_fill  = download->downloadedSize % http::ResumableDownload::ChunkMaxSize;
-		u32 left_in_chunk = http::ResumableDownload::ChunkMaxSize - current_fill;
-		u32 to_copy = MIN(size, left_in_chunk);
-		memcpy(&((u8 *) download->buffer)[current_fill], ptr, to_copy);
-
-		/* We have a block */
-		if(current_fill + to_copy == http::ResumableDownload::ChunkMaxSize)
-		{
-			download->last_result = download->on_chunk_(http::ResumableDownload::ChunkMaxSize);
-		}
-
-		download->downloadedSize += to_copy;
-		ptr += to_copy;
-		size -= to_copy;
-
-		/* Signal because download->downloadedSize updated */
-		download->notify();
-		if(download->last_result != 0)
-			return 0;
-	}
-
-	return nmemb;
-}
-
-size_t http::ResumableDownload::http_curl_header_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
-	http::ResumableDownload *downloader = (http::ResumableDownload *)userdata;
-
-	const char *end = buffer + nitems;
-	char *colpos = (char *)memchr(buffer, ':', nitems);
-
-	if (!colpos || colpos + 1 >= end)
-		return nitems;
-
-	const char *value = colpos + 1;
-	while (value < end && (*value == ' ' || *value == '\t')) ++value;
-	size_t hdrlen = (colpos - buffer);
-	size_t valuelen = nitems - (value - buffer);
-	if (nitems - valuelen >= 2 && end[-2] == '\r' && end[-1] == '\n')
-		valuelen -= 2;
-
-	std::string key(buffer, buffer + hdrlen);
-	std::string val(value, value + valuelen);
-	if (strcasecmp(key.c_str(), "content-length") == 0) {
-		u32 size = strtol(val.c_str(), NULL, 10);
-		if (size > 0) {
-			downloader->totalSize = size;
-		}
-	} else if (strcasecmp(key.c_str(), "x-filename") == 0) {
-		downloader->file_name = val;
-	}
-
-	if (!downloader->try_get_done && downloader->totalSize && (!(downloader->flags & http::ResumableDownload::flag_file_name) || !downloader->file_name.empty())) {
-		downloader->last_result = downloader->on_total_size_try_get_();
-		downloader->notify();
-		downloader->flags |= http::ResumableDownload::flag_size;
-		downloader->try_get_done = true;
-	}
-
-	return nitems;
-}
-
-Result http::ResumableDownload::perform_execute_once(const char *url, int redirection_depth)
-{
-	Result res;
-
-	if(battery_is_critical())
-		return APPERR_CRITICAL_BAT;
-
-	if(R_FAILED(res = this->setup_handle(url)))
-		return res;
-
-	CURLcode cres = curl_easy_perform(this->handle);
-
-	dlog("Completed execute_once, last_result = 0x%08lX", this->last_result);
-	dlog("CURL code: %d", cres);
-
-	if(this->last_result == 0 && cres != CURLE_OK)
-		this->last_result = APPERR_FAILED_CURL;
-	if(this->last_result == 0)
-	{
-		u32 current_fill = this->downloadedSize % http::ResumableDownload::ChunkMaxSize;
-		/* Write the last chunk */
-		if(current_fill)
-			this->on_chunk_(current_fill);
-		this->notify();
-	}
-
-	this->close_handle();
-	this->flags &= ~(http::ResumableDownload::flag_active | http::ResumableDownload::flag_exit);
-	return this->last_result;
-}
-
-Result http::ResumableDownload::setup_handle(const char *url)
-{
-	this->handle = curl_easy_init();
-	if(!this->handle) return APPERR_FAILED_CURL;
-
-	if(!this->append_header("User-Agent: " USER_AGENT))
-		goto fail;
-
-	curl_easy_setopt(this->handle, CURLOPT_URL, url);
-	/* We need to add a POST body */
-	if(this->method == HTTPC_METHOD_POST)
-	{
-		panic_assert(this->postdataPtr && this->postdataLen, "must provide postdata ptr and len for POST request");
-		curl_easy_setopt(this->handle, CURLOPT_POSTFIELDSIZE, this->postdataLen);
-		curl_easy_setopt(this->handle, CURLOPT_POSTFIELDS, this->postdataPtr);
-		curl_easy_setopt(this->handle, CURLOPT_POST, 1L);
-	}
-	/* For anything that's not GET otherwise we need to
-	 * set it, GET is default and therefore no extra work required */
-	else if(this->method != HTTPC_METHOD_GET)
-	{
-		curl_easy_setopt(this->handle, CURLOPT_CUSTOMREQUEST, method_string_from_enum(this->method));
-	}
-
-	curl_easy_setopt(this->handle, CURLOPT_TIMEOUT, this->timeout / 1000000000L);
-	curl_easy_setopt(this->handle, CURLOPT_SSL_VERIFYPEER, 0L);
-	curl_easy_setopt(this->handle, CURLOPT_SSL_VERIFYHOST, 0L);
-	curl_easy_setopt(this->handle, CURLOPT_MAXREDIRS, 5L);
-	curl_easy_setopt(this->handle, CURLOPT_NOPROGRESS, 1L);
-
-	curl_easy_setopt(this->handle, CURLOPT_WRITEFUNCTION, http::ResumableDownload::http_curl_write_callback);
-	curl_easy_setopt(this->handle, CURLOPT_HEADERFUNCTION, http::ResumableDownload::http_curl_header_callback);
-	curl_easy_setopt(this->handle, CURLOPT_HEADERDATA, this);
-
-	curl_easy_setopt(this->handle, CURLOPT_XFERINFODATA, this);
-	curl_easy_setopt(this->handle, CURLOPT_WRITEDATA, this);
-
-	if(this->downloadedSize != 0)
-	{
-		std::string val = "bytes=" + std::to_string(this->downloadedSize) + "-";
-		if(!this->append_header("Range", val.c_str()))
-			goto fail;
-	}
-
-	if(this->flags & http::ResumableDownload::flag_auth)
-	{
-		char *password;
-		if(!this->append_header("X-Auth-User", hsapi_user)) goto fail;
-		/*TRYJ(httpcAddRequestHeaderField(&this->hctx, "X-Auth-Password", password));*/password=(char*)malloc(hsapi_password_length+1);hsapi_password(password);password[hsapi_password_length]=0;if(!this->append_header("X-Auth-Password",password))goto fail;memset(password,0,hsapi_password_length);free(password);
-	}
-
-	panic_assert(!settings::get()->proxy_port, "Proxy not supported in curl backend!");
-
-	/* Set the headers */
-	curl_easy_setopt(handle, CURLOPT_HTTPHEADER, this->headers);
-
-	this->flags |= http::ResumableDownload::flag_active;
-	return 0;
-fail:
-	this->close_handle();
-	return APPERR_FAILED_CURL;
-}
-
-void http::ResumableDownload::abort()
-{
-	this->flags |= http::ResumableDownload::flag_exit;
-}
-
-Result http::ResumableDownload::global_init()
-{
-	return curl_global_init(CURL_GLOBAL_ALL) == 0
-		? 0 : APPERR_FAILED_CURL;
-}
-
-void http::ResumableDownload::backend_global_deinit()
-{
-	curl_global_cleanup();
-}
-
-#else
-	#error "HTTP_BACKEND has an improper value!"
 #endif
-

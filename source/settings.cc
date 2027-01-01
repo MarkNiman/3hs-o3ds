@@ -39,8 +39,8 @@
 #include "util.hh"
 #include "log.hh"
 
-#define SETTINGS_LOCATION "/3ds/3hs/settings"
-#define THEMES_DIR        "/3ds/3hs/themes/"
+#define SETTINGS_LOCATION "/3ds/3hs-o3ds/settings"
+#define THEMES_DIR        "/3ds/3hs-o3ds/themes/"
 #define SPECIAL_LIGHT     "special:light"
 #define SPECIAL_DARK      "special:dark"
 #define SPECIAL_PREFIX    "special:"
@@ -76,7 +76,7 @@ NewSettings *settings::get()
 static void write_settings_to_file()
 {
 	mkdir("/3ds", 0777);
-	mkdir("/3ds/3hs", 0777); /* ensure these dirs exist */
+	mkdir("/3ds/3hs-o3ds", 0777); /* ensure these dirs exist */
 	FILE *f = fopen(SETTINGS_LOCATION, "w");
 	panic_assert(f, "failed to open settings file for writing");
 
@@ -1024,7 +1024,6 @@ void settings::show()
 		{ str::progbar_screen     , str::progbar_screen_desc  , ID_ProgLoc      , true  },
 		{ str::language           , str::language_desc        , ID_Language     , true  },
 		{ str::lumalocalemode     , str::lumalocalemode_desc  , ID_Localemode   , true  },
-		{ str::proxy              , str::proxy_desc           , ID_Proxy        , true  },
 		{ str::max_elogs          , str::max_elogs_desc       , ID_MaxELogs     , true  },
 		{ str::def_sort_meth      , str::def_sort_meth_desc   , ID_Method       , true  },
 		{ str::def_sort_dir       , str::def_sort_dir_desc    , ID_Direction    , true  },

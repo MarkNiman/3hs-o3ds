@@ -22,7 +22,7 @@
 #include "panic.hh"
 #include "i18n.hh"
 
-#define PROXYFILE "/3ds/3hs/proxy"
+#define PROXYFILE "/3ds/3hs-o3ds/proxy"
 
 // https://3dbrew.org/wiki/HTTPC:SetProxy
 static Result httpcSetProxy(httpcContext *context, u16 port, u32 proxylen, const char *proxy,
