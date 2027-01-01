@@ -1,0 +1,5 @@
+offered_udp_packets_per_second,pc_to_console_tcp_bytes_per_second,console_to_pc_tcp_bytes_per_second,pc_to_console_udp_received,pc_to_console_udp_sent,pc_to_console_udp_loss_percent
+200,759075.17,714589.78,3063,3072,0.29
+300,781736.50,664974.49,3022,3072,1.63
+500,732533.04,689090.21,2655,3072,13.57
+1000,588366.23,683412.26,761,3072,75.23

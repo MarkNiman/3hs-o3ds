@@ -1,0 +1,40 @@
+name: Source checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check patch against this source snapshot
+        run: git apply --reverse --check patches/3hs-1.6.2-o3ds-pipeline.patch
+      - run: bash tests/o3ds.sh
+      - run: bash benchmarks/test-host.sh
+
+  arm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [httpc, curl]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile 3hs objects
+        run: |
+          docker run --rm --network none -v "$PWD:/src" -w /src \
+            devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5 \
+            bash ci/arm.sh ${{ matrix.backend }}
