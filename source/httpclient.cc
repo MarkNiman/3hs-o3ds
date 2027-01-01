@@ -15,6 +15,8 @@
  */
 
 #include "httpclient.hh"
+#include "o3ds_pipe.hh"
+#include "o3ds_range.hh"
 #include "dmn.hh"
 #include "hsapi.hh"
 #include "nblib/nblib/nb/single_object.hh"
@@ -87,13 +89,15 @@ void http::ResumableDownload::global_abort()
 	ResumableDownload::backend_global_deinit();
 }
 
-http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_check_enabled, bool dev_auth)
+http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_check_enabled, bool dev_auth, o3ds::Pipe *stream)
+	: stream(stream)
 {
 	this->hsapiEnabled = hsapi_enabled;
 	this->versionCheckEnabled = version_check_enabled;
 	if (dev_auth) this->requires_device_authentication();
 
-	this->buffer = malloc(http::ResumableDownload::ChunkMaxSize);
+	static_assert(o3ds::Pipe::block == ChunkMaxSize);
+	this->buffer = stream ? stream->current() : malloc(ChunkMaxSize);
 	panic_assert(this->buffer, "failed to allocate for download buffer");
 
 	static bool lock_is_init = false;
@@ -119,8 +123,6 @@ http::ResumableDownload::ResumableDownload(bool hsapi_enabled, bool version_chec
 
 http::ResumableDownload::~ResumableDownload()
 {
-	free(this->buffer);
-
 	ctr::LockedInScope slock { &current_download_lock };
 
 	if(this->next) this->next->prev = this->prev;
@@ -132,6 +134,15 @@ http::ResumableDownload::~ResumableDownload()
 	}
 
 	this->abort_and_close();
+	if (!stream) free(this->buffer);
+}
+
+Result http::ResumableDownload::deliver_chunk(size_t length)
+{
+	/* The CIA callback commits the current slot. Never reuse it for the next read. */
+	Result rc = this->on_chunk_(length);
+	if (stream && R_SUCCEEDED(rc)) this->buffer = stream->current();
+	return rc;
 }
 
 void http::ResumableDownload::abort_and_close()
@@ -152,6 +163,9 @@ void http::ResumableDownload::notify()
 
 Result http::ResumableDownload::execute_once()
 {
+	/* Avoid a retry when the writer failed during the preceding request. */
+	if (stream && stream->error()) return stream->error();
+
 	/* at this point we cannot execute anymore */
 	if(this->flags & http::ResumableDownload::flag_exit)
 		return APPERR_CANCELLED;
@@ -162,6 +176,7 @@ Result http::ResumableDownload::execute_once()
 	vlog("Trying to download URL '%s'...", this->url.c_str());
 	res = this->perform_execute_once(this->url.c_str(), 0);
 	ctr::dmn::decrease_sleep_lock_ref();
+	if (stream && stream->error()) return stream->error();
 	return res;
 }
 
@@ -226,6 +241,17 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 		}
 	}
 
+	/* A resumed response must start exactly where the last committed block ended. */
+	if (stream && downloaded()) {
+		char range[96]{};
+		if (status != 206 ||
+		    R_FAILED(httpcGetResponseHeader(&hctx, "Content-Range", range, sizeof(range) - 1)) ||
+		    !o3ds::resume_matches(range, downloaded(), maybe_total_size())) {
+			res = APPERR_NORANGE;
+			goto fail;
+		}
+	}
+
 #ifdef RELEASE
 	// We _may_ require a different 3hs version
 	if (this->versionCheckEnabled) { /* the idea is to made the version check optional because else updateserver:/3hs/version will fail... */
@@ -280,7 +306,9 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 
 	if(!(this->flags & http::ResumableDownload::flag_size))
 	{
-		TRYJ(httpcGetDownloadSizeState(&this->hctx, nullptr, &this->totalSize));
+		u32 length = 0;
+		TRYJ(httpcGetDownloadSizeState(&this->hctx, nullptr, &length));
+		this->totalSize = length;
 		if(R_FAILED(res = this->on_total_size_try_get_()))
 			goto fail;
 		this->notify();
@@ -308,9 +336,12 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 			elog("aborted http connection due to error: %08lX.", res);
 			goto fail;
 		}
-		if(res == (Result) HTTPC_RESULTCODE_DOWNLOADPENDING)
-			panic_assert(pos == prev_pos + http::ResumableDownload::ChunkMaxSize, "partial chunk when full expected");
 		chunk_size = pos - prev_pos;
+		if (pos < prev_pos || chunk_size > ChunkMaxSize ||
+		    (!chunk_size && res == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING)) {
+			res = APPERR_INCOMPLETE_WRITE;
+			goto fail;
+		}
 		if (this->hsapiEnabled && chunk_num == 0 && status != 200 && status != 206) {
 			nb::Result nbres;
 			if (nb::single_object::parse<nb::Result>(nbres, (u8 *)this->buffer, pos) == nb::StatusCode::SUCCESS) {
@@ -318,12 +349,17 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 				goto fail;
 			}
 		}
-		nres = this->on_chunk_(chunk_size);
-		/* we can't just assign res = nres becaues res may be either
-		 * HTTPC_RESULTCODE_DOWNLOADPENDING or 0, which we can't discard */
-		if(R_FAILED(nres)) res = nres;
-		this->notify();
+		if (stream && chunk_num == 0 && !downloaded() && status != 200) {
+			res = APPERR_NON200;
+			goto fail;
+		}
+		if (chunk_size && R_FAILED(nres = this->deliver_chunk(chunk_size))) {
+			res = nres;
+			goto fail;
+		}
 		this->downloadedSize += chunk_size;
+		++chunk_num;
+		this->notify();
 		prev_pos = pos;
 	} while(res == (Result) HTTPC_RESULTCODE_DOWNLOADPENDING);
 
@@ -453,17 +489,17 @@ size_t http::ResumableDownload::http_curl_write_callback(char *ptr, size_t size,
 		/* We have a block */
 		if(current_fill + to_copy == http::ResumableDownload::ChunkMaxSize)
 		{
-			download->last_result = download->on_chunk_(http::ResumableDownload::ChunkMaxSize);
+			download->last_result = download->deliver_chunk(http::ResumableDownload::ChunkMaxSize);
 		}
 
+		if (download->last_result != 0)
+			return 0;
 		download->downloadedSize += to_copy;
 		ptr += to_copy;
 		size -= to_copy;
 
 		/* Signal because download->downloadedSize updated */
 		download->notify();
-		if(download->last_result != 0)
-			return 0;
 	}
 
 	return nmemb;
@@ -528,7 +564,7 @@ Result http::ResumableDownload::perform_execute_once(const char *url, int redire
 		u32 current_fill = this->downloadedSize % http::ResumableDownload::ChunkMaxSize;
 		/* Write the last chunk */
 		if(current_fill)
-			this->on_chunk_(current_fill);
+			this->last_result = this->deliver_chunk(current_fill);
 		this->notify();
 	}
 

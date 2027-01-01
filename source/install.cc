@@ -14,7 +14,7 @@
  * this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "circular_queue.hh"
+#include "o3ds_pipe.hh"
 #include "httpclient.hh"
 #include "settings.hh"
 #include "install.hh"
@@ -61,9 +61,9 @@ struct thread_data {
 	ctr::Event thread_to_ui_event;
 	ctr::Event ui_to_thread_event;
 	Result last_result;
-	ThreadState state;
-	u32 known_offset;
-	u32 known_size;
+	std::atomic<ThreadState> state{ThreadState::Installing};
+	std::atomic<u32> known_offset;
+	std::atomic<u32> known_size;
 
 	thread_data() :
 		thread_to_ui_event(ctr::Event::ResetType::Oneshot),
@@ -141,7 +141,7 @@ static Result install_generic(http::ResumableDownload *downloader, thread_data &
 	data.last_result = 0;
 
 	// launch the actual install thread
-	ctr::thread<thread_data *> install_generic_thread(install_generic_thread_main, 1, (thread_data *)&data);
+	ctr::thread<> install_generic_thread([&data]{ install_generic_thread_main(&data); }, 1);
 
 	while (1)
 	{
@@ -153,7 +153,10 @@ static Result install_generic(http::ResumableDownload *downloader, thread_data &
 			/* the install thread wants us to display a timeout to the user */
 			if (ui::timeoutscreen(data.last_result, 10)) data.state = ThreadState::Abort;
 			else                                        data.state = ThreadState::Installing;
-			if (on_progress) (*on_progress)(downloader->downloaded(), downloader->maybe_total_size());
+			if (on_progress && size_unknown)
+				(*on_progress)(downloader->downloaded(), downloader->maybe_total_size());
+			else if (on_progress && data.known_size.load())
+				(*on_progress)(data.known_offset, data.known_size);
 			data.ui_to_thread_event.signal();
 		} else if (on_progress && data.state == ThreadState::Installing) {
 			/* the install thread wants us to simply update the progress */
@@ -209,12 +212,6 @@ struct TitleInformation {
 	u64 file_size;
 	bool isKTR;
 	u16 version;
-};
-
-struct Chunk {
-	void *ptr;
-	u32 size;
-	u32 offset;
 };
 
 static Result install_generic_file(get_url_func *get_url, prog_func *on_progress, bool reinstallable, const std::string& destdir, bool dev_auth = true)
@@ -316,6 +313,10 @@ static Result install_generic_cia(get_url_func *get_url, prog_func *on_progress,
 {
 	panic_assert(active_dl_handle == DL_HANDLE_INVALID, "[cia] May only have one download at a time");
 
+	/* Reserve all four buffers before a reinstall can modify an existing title. */
+	o3ds::Pipe pipe;
+	if (!pipe.valid()) return APPERR_OUT_OF_MEM;
+
 	/* firstly we perform the prerequisite checks */
 	FS_MediaType dest = info.tid.installation_media();
 	Result res;
@@ -360,41 +361,18 @@ static Result install_generic_cia(get_url_func *get_url, prog_func *on_progress,
 	 * some checks requiring file size, which is gotten through
 	 * downloader.on_total_size_try_get() */
 
-	http::ResumableDownload downloader(hsapi_enabled, do_ver_check, dev_auth);
+	http::ResumableDownload downloader(hsapi_enabled, do_ver_check, dev_auth, &pipe);
 	Handle ciaHandle = DL_HANDLE_INVALID;
-	u32 written;
-
 	thread_data data {};
-	CircularQueue<Chunk> chunks;
-	LightEvent stop_am_thread;
-	LightEvent_Init(&stop_am_thread, RESET_STICKY);
-	Result am_res = 0;
-
-	ctr::thread<> am_thread([&]() -> void {
-		u32 written;
-
-		while(!LightEvent_TryWait(&stop_am_thread))
-		{
-			const Chunk chunk = chunks.dequeue();
-
-			if (!chunk.ptr) break;
-
-			/* we don't need to add the FS_WRITE_FLUSH flag because AM just ignores write flags... */
-			am_res = FSFILE_Write(ciaHandle, &written, chunk.offset, chunk.ptr, chunk.size, 0);
-			free(chunk.ptr);
-
-			/* if we failed to write the cia abort the downloader */
-			if(R_FAILED(am_res))
-			{
-				downloader.abort();
-				break;
-			}
-
-			if (info.file_size != -1ULL) {
-				data.known_offset = chunk.offset + chunk.size;
-				data.known_size = info.file_size;
-			}
-		}
+	ctr::thread<> am_thread([&] {
+		pipe.drain([&](const void *src, uint32_t length, uint32_t offset) -> int32_t {
+			u32 written = 0;
+			Result wr = FSFILE_Write(ciaHandle, &written, offset, src, length, 0);
+			if (R_FAILED(wr)) return wr;
+			if (written != length) return APPERR_INCOMPLETE_WRITE;
+			data.known_offset = offset + length;
+			return 0;
+		});
 	}, 1);
 
 	downloader.on_total_size_try_get([&]() -> Result {
@@ -405,6 +383,8 @@ static Result install_generic_cia(get_url_func *get_url, prog_func *on_progress,
 		if(!have_enough_space(dest, downloader.maybe_total_size()))
 			return APPERR_NOSPACE;
 
+		/* Report completed writes, including across HTTP retries. */
+		data.known_size = downloader.maybe_total_size();
 		/* just here can we actually start installing */
 		res = AM_StartCiaInstall(dest.to_mediatype(), &ciaHandle);
 		if(R_FAILED(res)) ciaHandle = DL_HANDLE_INVALID;
@@ -414,22 +394,12 @@ static Result install_generic_cia(get_url_func *get_url, prog_func *on_progress,
 	});
 
 	downloader.on_chunk([&](size_t chunk_size) -> Result {
-		/* first we copy the data into a chunk and push it into the queue */
-		void *buf_copy = malloc(chunk_size);
-
-		if (!buf_copy)
-			return APPERR_OUT_OF_MEM;
-
-		memcpy(buf_copy, downloader.data_buffer(), chunk_size);
-		do {
-			if (chunks.try_enqueue(Chunk { .ptr = buf_copy, .size = chunk_size, .offset = downloader.downloaded() })) {
-				return 0;
-			}
-
-			svcSleepThread(0); /* yield just in case */
-		} while (!downloader.is_exiting());
-
-		free(buf_copy);
+		const u32 offset = pipe.queued_bytes();
+		const u32 total = downloader.maybe_total_size();
+		if (ciaHandle == DL_HANDLE_INVALID || offset > total || chunk_size > total - offset)
+			return APPERR_INCOMPLETE_WRITE;
+		if (!pipe.commit(chunk_size, [&]{ return downloader.is_exiting(); }))
+			return pipe.error() ? pipe.error() : (Result)APPERR_CANCELLED;
 		return 0;
 	});
 
@@ -440,29 +410,16 @@ static Result install_generic_cia(get_url_func *get_url, prog_func *on_progress,
 	bool homeAllowedRestore = aptIsHomeAllowed();
 	aptSetHomeAllowed(false);
 
-	res = install_generic(&downloader, data, get_url, on_progress, info.file_size == -1ULL);
+	res = install_generic(&downloader, data, get_url, on_progress, false);
 
-	do {
-		if (chunks.try_enqueue(Chunk{})) {
-			break;
-		}
-	} while (!am_thread.join(0));
-
-	if (R_FAILED(res) || R_FAILED(am_res)) {
-		LightEvent_Signal(&stop_am_thread);
-	}
-
-	/* wait for thread exit */
+	pipe.finish(R_SUCCEEDED(res));
 	am_thread.join();
-
-	/* clean up any leftover chunks */
-	while (!chunks.empty())
-		free(chunks.dequeue().ptr);
-
-	ilog("install_generic returned %08lX", res);
-	ilog("AM thread returned %08lX", am_res);
-	if(R_FAILED(am_res))
-		res = am_res;
+	if (pipe.error()) res = pipe.error();
+	if (R_SUCCEEDED(res) && (!pipe.written() || pipe.written() != downloader.maybe_total_size()))
+		res = APPERR_INCOMPLETE_WRITE;
+	if (R_SUCCEEDED(res) && on_progress)
+		(*on_progress)(pipe.written(), pipe.written());
+	ilog("O3DS wrote %lu bytes, writer queue full %lu times", (unsigned long)pipe.written(), (unsigned long)pipe.waits());
 
 	/* finalize install */
 	if (ciaHandle != DL_HANDLE_INVALID)
